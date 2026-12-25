@@ -7,12 +7,17 @@ import {
 const PLUGIN_NAME = 'withIosDeviceDebugBundle';
 const PLUGIN_VERSION = '1.0.0';
 const PHASE_NAME = 'Bundle React Native code and images';
-const OLD_DEBUG_SKIP = 'if [[ "$CONFIGURATION" = *Debug* ]]; then\\n  export SKIP_BUNDLING=1\\nfi';
-const DEVICE_AWARE_DEBUG_SKIP = 'if [[ "$CONFIGURATION" = *Debug* && "$PLATFORM_NAME" == *simulator ]]; then\\n  export SKIP_BUNDLING=1\\nfi';
-const REACT_NATIVE_XCODE_SCRIPT =
-  '`"$NODE_BINARY" --print "require(\'path\').dirname(require.resolve(\'react-native/package.json\')) + \'/scripts/react-native-xcode.sh\'"`';
-const PHYSICAL_DEVICE_RELEASE_CONFIG =
-  'if [[ "$CONFIGURATION" = *Debug* && "$PLATFORM_NAME" != *simulator ]]; then\\n  export CONFIGURATION=Release\\nfi';
+// Build phase scripts are stored in the project file with their quotes escaped.
+const escapeQuotes = (script: string): string => script.replace(/"/g, '\\"');
+
+const OLD_DEBUG_SKIP = escapeQuotes('if [[ "$CONFIGURATION" = *Debug* ]]; then\\n  export SKIP_BUNDLING=1\\nfi');
+const DEVICE_AWARE_DEBUG_SKIP = escapeQuotes('if [[ "$CONFIGURATION" = *Debug* && "$PLATFORM_NAME" == *simulator ]]; then\\n  export SKIP_BUNDLING=1\\nfi');
+const REACT_NATIVE_XCODE_SCRIPT = escapeQuotes(
+  '`"$NODE_BINARY" --print "require(\'path\').dirname(require.resolve(\'react-native/package.json\')) + \'/scripts/react-native-xcode.sh\'"`',
+);
+const PHYSICAL_DEVICE_RELEASE_CONFIG = escapeQuotes(
+  'if [[ "$CONFIGURATION" = *Debug* && "$PLATFORM_NAME" != *simulator ]]; then\\n  export CONFIGURATION=Release\\nfi',
+);
 const PHYSICAL_DEVICE_PRODUCTION_BUNDLE =
   `${PHYSICAL_DEVICE_RELEASE_CONFIG}\\n\\n${REACT_NATIVE_XCODE_SCRIPT}`;
 
