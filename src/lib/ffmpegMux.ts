@@ -13,6 +13,8 @@ import { NativeModules, Platform } from 'react-native';
 const { MediaMuxerModule } = NativeModules as {
   MediaMuxerModule?: {
     mux(videoPath: string, audioPath: string, outputPath: string): Promise<string>;
+    appendDecrypted?(inputPath: string, outputPath: string, keyPath: string, ivHex: string): Promise<void>;
+    remuxTsToMp4?(inputPath: string, outputPath: string): Promise<void>;
   };
 };
 
@@ -33,4 +35,25 @@ export async function muxVideoAudio(
     );
   }
   await MediaMuxerModule.mux(videoPath, audioPath, outputPath);
+}
+
+/** Decrypt an AES-128-CBC HLS segment and append the plaintext to `outputPath`. */
+export async function appendDecryptedSegment(
+  inputPath: string,
+  outputPath: string,
+  keyPath: string,
+  ivHex: string,
+): Promise<void> {
+  if (!MediaMuxerModule?.appendDecrypted) {
+    throw new MuxNotSupportedError('Encrypted HLS needs a newer app build (native decryption is missing).');
+  }
+  await MediaMuxerModule.appendDecrypted(inputPath, outputPath, keyPath, ivHex);
+}
+
+/** Losslessly remux an H.264/AAC MPEG-TS file into an mp4 that Photos accepts. */
+export async function remuxTsToMp4(inputPath: string, outputPath: string): Promise<void> {
+  if (!MediaMuxerModule?.remuxTsToMp4) {
+    throw new MuxNotSupportedError('Converting .ts to .mp4 needs a newer app build.');
+  }
+  await MediaMuxerModule.remuxTsToMp4(inputPath, outputPath);
 }

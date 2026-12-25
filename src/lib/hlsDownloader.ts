@@ -2,7 +2,8 @@ import * as FileSystem from 'expo-file-system/legacy';
 import { File, Paths } from 'expo-file-system';
 import { fetch as expoFetch } from 'expo/fetch';
 import { extractSessionCookies } from './cookieManager';
-import { debugLog } from './releaseLogger';
+import { appendDecryptedSegment, remuxTsToMp4 } from './ffmpegMux';
+import { debugLog, debugWarn } from './releaseLogger';
 import { DetectedMedia, DownloadStatus } from '../types';
 
 export class DRMProtectedError extends Error {
@@ -21,14 +22,16 @@ export interface DownloadOptions {
 }
 
 interface HLSKey { method: string; uri: string; iv?: string; }
+/** A downloaded file plus what is needed to decrypt it, if encrypted. */
+interface LocalSegment { path: string; keyPath?: string; ivHex?: string; }
 interface ParsedPlaylist {
   segments: string[];
   byteRanges?: (string | null)[];
-  extinf: string[];
-  targetDuration: number;
   mediaSequence: number;
-  key?: HLSKey;
+  /** Key in effect for each segment; undefined where the segment is clear. */
+  keys: (HLSKey | undefined)[];
   initSegmentUrl?: string;
+  initKey?: HLSKey;
   isFmp4: boolean;
 }
 
@@ -67,19 +70,16 @@ function parseMaster(content: string, baseUrl: string): string | null {
   return bestUri;
 }
 
-function parseMedia(content: string, baseUrl: string): ParsedPlaylist {
+export function parseMedia(content: string, baseUrl: string): ParsedPlaylist {
   const lines = content.split('\n').map(l => l.trim());
-  const segments: string[] = [], extinf: string[] = [], byteRanges: (string | null)[] = [];
-  let targetDuration = 10, mediaSequence = 0, isFmp4 = false;
-  let key: HLSKey | undefined, initSegmentUrl: string | undefined;
-  let pendingExtinf = '';
+  const segments: string[] = [], keys: (HLSKey | undefined)[] = [], byteRanges: (string | null)[] = [];
+  let mediaSequence = 0, isFmp4 = false;
+  let key: HLSKey | undefined, initKey: HLSKey | undefined, initSegmentUrl: string | undefined;
   let pendingByteRange: string | null = null;
   let currentOffset = 0;
 
   for (const line of lines) {
-    if (line.startsWith('#EXT-X-TARGETDURATION:'))
-      targetDuration = parseInt(line.split(':')[1], 10);
-    else if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:'))
+    if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:'))
       mediaSequence = parseInt(line.split(':')[1], 10);
     else if (line.startsWith('#EXT-X-KEY:')) {
       const method = line.match(/METHOD=([^,\s]+)/)?.[1] ?? '';
@@ -98,11 +98,9 @@ function parseMedia(content: string, baseUrl: string): ParsedPlaylist {
       key = { method, uri: resolveUrl(rawUri, baseUrl), iv };
     } else if (line.startsWith('#EXT-X-MAP:')) {
       const u = line.match(/URI="([^"]+)"/)?.[1];
-      if (u) { initSegmentUrl = resolveUrl(u, baseUrl); isFmp4 = true; }
+      if (u) { initSegmentUrl = resolveUrl(u, baseUrl); initKey = key; isFmp4 = true; }
     } else if (line.startsWith('#EXT-X-BYTERANGE:')) {
       pendingByteRange = line.split(':')[1].trim();
-    } else if (line.startsWith('#EXTINF:')) {
-      pendingExtinf = line;
     } else if (line && !line.startsWith('#')) {
       const segUrl = resolveUrl(line, baseUrl);
       // Reject lines that resolve to a non-HTTP or whitespace-containing URL
@@ -110,8 +108,7 @@ function parseMedia(content: string, baseUrl: string): ParsedPlaylist {
       // would otherwise become "https:// Source: script.js" and crash the download).
       if (!/^https?:\/\/\S/i.test(segUrl)) continue;
       segments.push(segUrl);
-      extinf.push(pendingExtinf || '#EXTINF:10.0,');
-      pendingExtinf = '';
+      keys.push(key);
 
       if (pendingByteRange) {
         const parts = pendingByteRange.split('@');
@@ -124,10 +121,11 @@ function parseMedia(content: string, baseUrl: string): ParsedPlaylist {
         byteRanges.push(null);
       }
 
-      if (line.includes('.m4s') || (line.includes('.mp4') && !line.includes('.m3u8'))) isFmp4 = true;
+      // Match the file extension only: "video.mp4/seg-1.ts" is MPEG-TS.
+      if (/\.(?:m4s|mp4)(?:[?#]|$)/i.test(line)) isFmp4 = true;
     }
   }
-  return { segments, byteRanges, extinf, targetDuration, mediaSequence, key, initSegmentUrl, isFmp4 };
+  return { segments, byteRanges, mediaSequence, keys, initSegmentUrl, initKey, isFmp4 };
 }
 
 function makeHeaders(cookies: string, ua: string, referer: string): Record<string, string> {
@@ -232,8 +230,8 @@ function segmentBatchSize(segments: string[], byteRanges?: (string | null)[]): n
 
 async function muxSegments(
   taskId: string,
-  initPath: string | undefined,
-  segPaths: string[],
+  init: LocalSegment | undefined,
+  segPaths: LocalSegment[],
   isFmp4: boolean,
   onProgress?: (done: number, total: number) => void,
 ): Promise<string> {
@@ -243,56 +241,50 @@ async function muxSegments(
 
   debugLog(`[muxSegments] Started muxing ${segPaths.length} segments into video.${ext}`);
 
-  if (initPath) {
-    debugLog(`[muxSegments] Appending init segment: ${initPath}`);
-    const initFile = new File(initPath);
-    const bytes = await initFile.bytes();
+  const append = async (segment: LocalSegment) => {
+    if (segment.keyPath && segment.ivHex) {
+      await appendDecryptedSegment(segment.path, outFile.uri, segment.keyPath, segment.ivHex);
+      return;
+    }
+    const bytes = await new File(segment.path).bytes();
     outFile.write(bytes, { append: true });
+  };
+
+  if (init) {
+    debugLog(`[muxSegments] Appending init segment: ${init.path}`);
+    await append(init);
   }
 
   for (let i = 0; i < segPaths.length; i++) {
     if (i % 10 === 0 || i === segPaths.length - 1) {
       debugLog(`[muxSegments] Appending segment ${i + 1}/${segPaths.length}`);
     }
-    const segFile = new File(segPaths[i]);
-    const bytes = await segFile.bytes();
-    outFile.write(bytes, { append: true });
+    await append(segPaths[i]);
     onProgress?.(i + 1, segPaths.length);
   }
 
   if (outFile.size === 0) throw new Error('Output file is empty - segments may be corrupted or the URL expired');
   debugLog(`[muxSegments] Completed. Output size: ${outFile.size}`);
+  if (isFmp4) return outFile.uri;
 
-  return outFile.uri;
+  // Photos rejects .ts files, so rewrap as mp4. If the stream holds something
+  // the remuxer can't carry over, the .ts is still a complete, playable video.
+  const mp4File = new File(Paths.document, 'downloads', taskId, 'video.mp4');
+  try {
+    await remuxTsToMp4(outFile.uri, mp4File.uri);
+    if (!mp4File.exists || mp4File.size === 0) throw new Error('Remuxed file is empty');
+  } catch (err) {
+    debugWarn('[muxSegments] Keeping .ts, mp4 remux failed:', (err as Error).message);
+    return outFile.uri;
+  }
+  outFile.delete();
+  return mp4File.uri;
 }
 
-async function writePlaylist(
-  taskDir: string,
-  segPaths: string[],
-  extinf: string[],
-  targetDuration: number,
-  mediaSequence: number,
-  key: HLSKey | undefined,
-  localKeyPath: string | undefined,
-  localInitPath: string | undefined,
-): Promise<string> {
-  const playlistPath = `${taskDir}playlist.m3u8`;
-  const lines = [
-    '#EXTM3U', '#EXT-X-VERSION:3',
-    `#EXT-X-TARGETDURATION:${targetDuration}`,
-    `#EXT-X-MEDIA-SEQUENCE:${mediaSequence}`,
-  ];
-  if (key && localKeyPath) {
-    lines.push(`#EXT-X-KEY:METHOD=${key.method},URI="${localKeyPath}"${key.iv ? `,IV=${key.iv}` : ''}`);
-  }
-  if (localInitPath) lines.push(`#EXT-X-MAP:URI="${localInitPath}"`);
-  segPaths.forEach((p, i) => {
-    lines.push(extinf[i] || '#EXTINF:10.0,');
-    lines.push(p);
-  });
-  lines.push('#EXT-X-ENDLIST');
-  await FileSystem.writeAsStringAsync(playlistPath, lines.join('\n'));
-  return playlistPath;
+/** IV for a segment: the explicit IV attribute, else its media sequence number (RFC 8216 §5.2). */
+export function segmentIvHex(key: HLSKey, sequence: number): string {
+  const hex = key.iv ? key.iv.replace(/^0x/i, '') : sequence.toString(16);
+  return hex.padStart(32, '0');
 }
 
 export async function downloadHLS(
@@ -361,21 +353,31 @@ export async function downloadHLS(
 
   if (signal?.aborted) throw new Error('Cancelled');
 
-  const { segments, byteRanges, extinf, targetDuration, mediaSequence, key, initSegmentUrl, isFmp4 } =
+  const { segments, byteRanges, mediaSequence, keys, initSegmentUrl, initKey, isFmp4 } =
     parseMedia(raw, playlistUrl);
 
   if (segments.length === 0) throw new Error('No segments found in playlist');
 
-  let localKeyPath: string | undefined;
-  if (key) {
-    localKeyPath = `${taskDir}enc.key`;
-    await downloadSegment(key.uri, localKeyPath, resolvedHeaders, signal);
-  }
+  // Only whole-segment AES-128 can be decrypted here. Fail before downloading
+  // rather than "completing" with ciphertext or a bare playlist file.
+  const allKeys = [...keys, initKey].filter((k): k is HLSKey => !!k);
+  const unsupported = allKeys.find((k) => k.method !== 'AES-128');
+  if (unsupported) throw new Error(`Unsupported HLS encryption: ${unsupported.method}`);
 
-  let localInitPath: string | undefined;
+  const keyPaths = new Map<string, string>();
+  for (const { uri } of allKeys) {
+    if (keyPaths.has(uri)) continue;
+    const keyPath = `${taskDir}enc${keyPaths.size}.key`;
+    await downloadSegment(uri, keyPath, resolvedHeaders, signal);
+    keyPaths.set(uri, keyPath);
+  }
+  const toLocalSegment = (path: string, key: HLSKey | undefined, sequence: number): LocalSegment =>
+    key ? { path, keyPath: keyPaths.get(key.uri), ivHex: segmentIvHex(key, sequence) } : { path };
+
+  let localInit: LocalSegment | undefined;
   if (initSegmentUrl) {
-    localInitPath = `${taskDir}init.mp4`;
-    await downloadSegment(initSegmentUrl, localInitPath, resolvedHeaders, signal);
+    localInit = toLocalSegment(`${taskDir}init.mp4`, initKey, mediaSequence);
+    await downloadSegment(initSegmentUrl, localInit.path, resolvedHeaders, signal);
   }
 
   onStatus?.('downloading');
@@ -414,23 +416,11 @@ export async function downloadHLS(
 
   onStatus?.('assembling');
 
-  if (key) {
-    // Encrypted stream (AES-128, SAMPLE-AES, etc.) — write a local playlist
-    // so the player decrypts during playback rather than us muxing raw ciphertext.
-    return writePlaylist(
-      taskDir,
-      segPaths,
-      extinf,
-      targetDuration,
-      mediaSequence,
-      key,
-      localKeyPath,
-      localInitPath,
-    );
-  }
-
   return muxSegments(
-    taskId, localInitPath, segPaths, isFmp4,
+    taskId,
+    localInit,
+    segPaths.map((path, i) => toLocalSegment(path, keys[i], mediaSequence + i)),
+    isFmp4,
     (done, total) => onProgress?.(done, total),
   );
 }

@@ -26,6 +26,7 @@ import * as path from 'path';
 const SWIFT_SOURCE = `\
 import Foundation
 import AVFoundation
+import CommonCrypto
 import React
 
 @objc(MediaMuxerModule)
@@ -108,6 +109,91 @@ class MediaMuxerModule: NSObject {
     }
   }
 
+  /// Decrypt one AES-128-CBC (PKCS#7) HLS segment and append it to outputPath.
+  @objc(appendDecrypted:outputPath:keyPath:ivHex:resolver:rejecter:)
+  func appendDecrypted(_ inputPath: String,
+                       outputPath: String,
+                       keyPath: String,
+                       ivHex: String,
+                       resolver: @escaping RCTPromiseResolveBlock,
+                       rejecter: @escaping RCTPromiseRejectBlock) {
+    DispatchQueue.global(qos: .userInitiated).async {
+      do {
+        try autoreleasepool {
+          try Self.decryptAndAppend(
+            input: URL(fileURLWithPath: Self.stripScheme(inputPath)),
+            output: URL(fileURLWithPath: Self.stripScheme(outputPath)),
+            keyFile: URL(fileURLWithPath: Self.stripScheme(keyPath)),
+            ivHex: ivHex)
+        }
+        resolver(nil)
+      } catch {
+        rejecter("DECRYPT_ERROR", error.localizedDescription, error)
+      }
+    }
+  }
+
+  /// Losslessly remux an H.264/AAC .ts file into an .mp4 that Photos accepts.
+  @objc(remuxTsToMp4:outputPath:resolver:rejecter:)
+  func remuxTsToMp4(_ inputPath: String,
+                    outputPath: String,
+                    resolver: @escaping RCTPromiseResolveBlock,
+                    rejecter: @escaping RCTPromiseRejectBlock) {
+    DispatchQueue.global(qos: .userInitiated).async {
+      do {
+        try TSRemuxer.remux(input: URL(fileURLWithPath: Self.stripScheme(inputPath)),
+                            output: URL(fileURLWithPath: Self.stripScheme(outputPath)))
+        resolver(nil)
+      } catch {
+        rejecter("REMUX_ERROR", error.localizedDescription, error)
+      }
+    }
+  }
+
+  private static func decryptError(_ message: String) -> NSError {
+    return NSError(domain: "MediaMuxerModule", code: 1,
+                   userInfo: [NSLocalizedDescriptionKey: message])
+  }
+
+  static func decryptAndAppend(input: URL, output: URL, keyFile: URL, ivHex: String) throws {
+    let key = try Data(contentsOf: keyFile)
+    guard key.count == kCCKeySizeAES128 else {
+      throw decryptError("Invalid HLS key (\\(key.count) bytes, expected 16)")
+    }
+    let hex = Array(ivHex)
+    let iv = stride(from: 0, to: hex.count - 1, by: 2).compactMap {
+      UInt8(String(hex[$0...($0 + 1)]), radix: 16)
+    }
+    guard hex.count == 32, iv.count == kCCBlockSizeAES128 else {
+      throw decryptError("Invalid HLS IV")
+    }
+
+    let encrypted = try Data(contentsOf: input)
+    var plain = Data(count: encrypted.count + kCCBlockSizeAES128)
+    let capacity = plain.count
+    var written = 0
+    let status = plain.withUnsafeMutableBytes { out in
+      encrypted.withUnsafeBytes { src in
+        key.withUnsafeBytes { k in
+          CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
+                  CCOptions(kCCOptionPKCS7Padding),
+                  k.baseAddress, key.count, iv,
+                  src.baseAddress, encrypted.count,
+                  out.baseAddress, capacity, &written)
+        }
+      }
+    }
+    guard status == kCCSuccess else {
+      throw decryptError("Segment decryption failed (status \\(status))")
+    }
+    plain.count = written
+
+    let handle = try FileHandle(forWritingTo: output)
+    defer { try? handle.close() }
+    try handle.seekToEnd()
+    try handle.write(contentsOf: plain)
+  }
+
   private static func stripScheme(_ p: String) -> String {
     return p.hasPrefix("file://") ? String(p.dropFirst(7)) : p
   }
@@ -123,6 +209,16 @@ RCT_EXTERN_METHOD(mux:(NSString *)videoPath
                   outputPath:(NSString *)outputPath
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(appendDecrypted:(NSString *)inputPath
+                  outputPath:(NSString *)outputPath
+                  keyPath:(NSString *)keyPath
+                  ivHex:(NSString *)ivHex
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(remuxTsToMp4:(NSString *)inputPath
+                  outputPath:(NSString *)outputPath
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
 @end
 `;
 
@@ -131,12 +227,15 @@ RCT_EXTERN_METHOD(mux:(NSString *)videoPath
 const SUBDIR = 'MediaMuxer';
 const SWIFT_FILE = 'MediaMuxerModule.swift';
 const OBJC_FILE  = 'MediaMuxerModule.m';
+// Plain Swift source kept next to this plugin and copied in as is.
+const REMUXER_FILE = 'TSRemuxer.swift';
 
 function writeMuxerFiles(projectRoot: string): void {
   const dir = path.join(projectRoot, 'ios', SUBDIR);
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, SWIFT_FILE), SWIFT_SOURCE);
   fs.writeFileSync(path.join(dir, OBJC_FILE),  OBJC_BRIDGE);
+  fs.copyFileSync(path.join(__dirname, 'ios', REMUXER_FILE), path.join(dir, REMUXER_FILE));
 }
 
 // ── Xcode project manipulation ────────────────────────────────────────────────
@@ -161,7 +260,7 @@ function addToXcodeProject(project: any, appTargetName: string): void {
 
   const sources = project.pbxSourcesBuildPhaseObj(targetKey);
   const allFiles = project.pbxFileReferenceSection();
-  for (const filename of [SWIFT_FILE, OBJC_FILE]) {
+  for (const filename of [SWIFT_FILE, OBJC_FILE, REMUXER_FILE]) {
     if (sources.files.some((file: any) => file.comment === `${filename} in Sources`)) continue;
     const existingRef = Object.keys(allFiles).find((key) => {
       const entry = allFiles[key];

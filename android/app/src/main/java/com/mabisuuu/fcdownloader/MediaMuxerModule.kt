@@ -10,8 +10,12 @@ import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * Lossless `-c copy` style mux of an MP4 (H.264) video track + M4A (AAC) audio
@@ -36,6 +40,45 @@ class MediaMuxerModule(reactContext: ReactApplicationContext) :
 
     private fun stripScheme(path: String): String =
         if (path.startsWith("file://")) path.removePrefix("file://") else path
+
+    /** Decrypt one AES-128-CBC (PKCS#7) HLS segment and append it to `outputPath`. */
+    @ReactMethod
+    fun appendDecrypted(
+        inputPath: String, outputPath: String, keyPath: String, ivHex: String, promise: Promise,
+    ) {
+        executor.execute {
+            try {
+                val key = File(stripScheme(keyPath)).readBytes()
+                require(key.size == 16) { "Invalid HLS key (${key.size} bytes, expected 16)" }
+                require(ivHex.length == 32) { "Invalid HLS IV" }
+                val iv = ivHex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+
+                // For AES, PKCS5Padding is the JCA name for PKCS#7.
+                val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+                cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
+                val plain = cipher.doFinal(File(stripScheme(inputPath)).readBytes())
+                FileOutputStream(File(stripScheme(outputPath)), true).use { it.write(plain) }
+                promise.resolve(null)
+            } catch (e: Exception) {
+                Log.e(TAG, "Segment decryption failed", e)
+                promise.reject("DECRYPT_ERROR", e.message ?: "unknown error")
+            }
+        }
+    }
+
+    /** Losslessly remux an H.264/AAC .ts file into an .mp4 the gallery accepts. */
+    @ReactMethod
+    fun remuxTsToMp4(inputPath: String, outputPath: String, promise: Promise) {
+        executor.execute {
+            try {
+                TsRemuxer.remux(stripScheme(inputPath), stripScheme(outputPath))
+                promise.resolve(null)
+            } catch (e: Exception) {
+                Log.e(TAG, "TS remux failed", e)
+                promise.reject("REMUX_ERROR", e.message ?: "unknown error")
+            }
+        }
+    }
 
     @ReactMethod
     fun mux(videoPath: String, audioPath: String, outputPath: String, promise: Promise) {
