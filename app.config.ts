@@ -97,6 +97,8 @@ export default ({ config }: ConfigContext): ExpoConfig => {
       // Keep Debug iPhone builds usable when Metro is unavailable by embedding
       // a JS bundle; simulator Debug builds still load from Metro.
       './plugins/withIosDeviceDebugBundle',
+      // Raise pods whose minimum iOS version is too old for current Xcode.
+      './plugins/withPodsDeploymentTarget',
       // iOS native MediaMuxer (AVAssetExportSession) — used for HD YouTube mux on iOS
       './plugins/withMediaMuxer',
       // iOS Share Extension — appears in Safari's share sheet
