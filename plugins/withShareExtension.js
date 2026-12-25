@@ -461,29 +461,51 @@ function addShareIntentModuleToXcodeProject(project, appTargetName) {
   project.addSourceFile(SHARE_INTENT_OBJC_FILE,  { target: target.uuid }, groupResult.uuid);
 }
 
+// A step that no longer matches Expo's template must stop the prebuild; skipping
+// it would ship an app that quietly lacks the shared-link fallback.
+function replaceInAppDelegate(contents, search, replacement, step) {
+  if (!contents.includes(search)) {
+    throw new Error(`withShareExtension: could not find where to add ${step} in AppDelegate`);
+  }
+  return contents.replace(search, () => replacement);
+}
+
 function patchAppDelegateForPendingShareFallback(contents) {
   if (contents.includes('pendingShareKey = "pendingShareUrl"')) {
     return contents;
   }
 
-  let next = contents.replace(
+  let next = replaceInAppDelegate(
+    contents,
     '  var reactNativeFactory: RCTReactNativeFactory?\n',
     `  var reactNativeFactory: RCTReactNativeFactory?\n\n  private let appGroupId = "${APP_GROUP}"\n  private let pendingShareKey = "pendingShareUrl"\n`,
+    'the shared storage keys',
   );
 
-  next = next.replace(
+  next = replaceInAppDelegate(
+    next,
     '#endif\n\n    return super.application(application, didFinishLaunchingWithOptions: launchOptions)',
     `#endif\n\n    if let launchUrl = launchOptions?[.url] as? URL {\n      storePendingShareUrl(from: launchUrl)\n    }\n\n    return super.application(application, didFinishLaunchingWithOptions: launchOptions)`,
+    'the launch link handler',
   );
 
-  next = next.replace(
-    '  ) -> Bool {\n    let result = RCTLinkingManager.application(app, open: url, options: options)',
-    `  ) -> Bool {\n    storePendingShareUrl(from: url)\n    let result = RCTLinkingManager.application(app, open: url, options: options)`,
+  // Match the method signatures only, since Expo has reworded the bodies before.
+  const openUrlStart =
+    '    open url: URL,\n    options: [UIApplication.OpenURLOptionsKey: Any] = [:]\n  ) -> Bool {\n';
+  next = replaceInAppDelegate(
+    next,
+    openUrlStart,
+    `${openUrlStart}    storePendingShareUrl(from: url)\n`,
+    'the open link handler',
   );
 
-  next = next.replace(
-    '  ) -> Bool {\n    let result = RCTLinkingManager.application(application, continue: userActivity, restorationHandler: restorationHandler)',
-    `  ) -> Bool {\n    if let url = userActivity.webpageURL {\n      storePendingShareUrl(from: url)\n    }\n    let result = RCTLinkingManager.application(application, continue: userActivity, restorationHandler: restorationHandler)`,
+  const userActivityStart =
+    '    continue userActivity: NSUserActivity,\n    restorationHandler: @escaping ([UIUserActivityRestoring]?) -> Void\n  ) -> Bool {\n';
+  next = replaceInAppDelegate(
+    next,
+    userActivityStart,
+    `${userActivityStart}    if let url = userActivity.webpageURL {\n      storePendingShareUrl(from: url)\n    }\n`,
+    'the universal link handler',
   );
 
   const helpers = `
@@ -541,7 +563,12 @@ function patchAppDelegateForPendingShareFallback(contents) {
   }
 `;
 
-  return next.replace('\n}\n\nclass ReactNativeDelegate:', `${helpers}\n}\n\nclass ReactNativeDelegate:`);
+  return replaceInAppDelegate(
+    next,
+    '\n}\n\nclass ReactNativeDelegate:',
+    `${helpers}\n}\n\nclass ReactNativeDelegate:`,
+    'the shared link helpers',
+  );
 }
 
 // ── Plugin ────────────────────────────────────────────────────────────────────
