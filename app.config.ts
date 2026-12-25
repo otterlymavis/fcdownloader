@@ -99,6 +99,8 @@ export default ({ config }: ConfigContext): ExpoConfig => {
       './plugins/withIosDeviceDebugBundle',
       // Raise pods whose minimum iOS version is too old for current Xcode.
       './plugins/withPodsDeploymentTarget',
+      // Adopt the UIScene lifecycle, which iOS 27 requires at launch.
+      './plugins/withSceneLifecycle',
       // iOS native MediaMuxer (AVAssetExportSession) — used for HD YouTube mux on iOS
       './plugins/withMediaMuxer',
       // iOS Share Extension — appears in Safari's share sheet
