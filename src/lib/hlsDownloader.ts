@@ -432,3 +432,30 @@ export async function deleteDownload(taskId: string): Promise<void> {
     if (info.exists) await FileSystem.deleteAsync(dir, { idempotent: true });
   } catch {}
 }
+
+// Everything a downloader writes on the way to the finished video: HLS and DASH
+// segments, init segments, keys and their resume markers.
+const DOWNLOAD_PIECE = /^(?:(?:\w+_)?(?:seg\d+\.(?:ts|m4s)|init\.mp4)|enc\d*\.key)(?:\.done)?$/;
+
+/**
+ * Remove the pieces a completed download was assembled from. Does nothing unless
+ * the finished video exists; older encrypted downloads ended in a playlist.m3u8
+ * whose segments are the only copy of the video, so those are left alone.
+ */
+export async function removeDownloadPieces(finishedPath: string): Promise<void> {
+  try {
+    if (!/\/downloads\/[^/]+\/[^/]+$/.test(finishedPath) || /\.m3u8$/i.test(finishedPath)) return;
+    const finished = await FileSystem.getInfoAsync(finishedPath);
+    if (!finished.exists || (finished.size ?? 0) === 0) return;
+
+    const dir = finishedPath.slice(0, finishedPath.lastIndexOf('/') + 1);
+    const pieces = (await FileSystem.readDirectoryAsync(dir))
+      .filter((name) => DOWNLOAD_PIECE.test(name) && !finishedPath.endsWith(`/${name}`));
+    for (const name of pieces) {
+      await FileSystem.deleteAsync(dir + name, { idempotent: true });
+    }
+    if (pieces.length > 0) debugLog(`[removeDownloadPieces] removed ${pieces.length} files from`, dir);
+  } catch (err) {
+    debugWarn('[removeDownloadPieces] failed:', (err as Error).message);
+  }
+}

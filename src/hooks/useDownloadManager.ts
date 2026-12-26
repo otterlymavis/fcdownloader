@@ -3,7 +3,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as FileSystem from 'expo-file-system/legacy';
 import { Platform } from 'react-native';
 import { DetectedMedia, DownloadStatus, DownloadStrategy, DownloadTask } from '../types';
-import { deleteDownload } from '../lib/hlsDownloader';
+import { deleteDownload, removeDownloadPieces } from '../lib/hlsDownloader';
 import { DRMProtectedError, pickStrategy, runDownload } from '../lib/downloadStrategies';
 import { ServerExtractionError } from '../lib/serverExtractor';
 import { extractionManager } from '../lib/extractionManager';
@@ -24,6 +24,15 @@ export function rebasePersistedDownloadPath(
   if (markerIndex < 0) return path;
   const relativePath = path.slice(markerIndex + marker.length);
   return `${FileSystem.documentDirectory}${relativePath}`;
+}
+
+/** Free the space of downloads that completed before their pieces were cleaned up. */
+async function removeLeftoverPieces(tasks: DownloadTask[]): Promise<void> {
+  for (const task of tasks) {
+    if (task.status === 'completed' && task.localPlaylistPath) {
+      await removeDownloadPieces(task.localPlaylistPath);
+    }
+  }
 }
 
 export function isRetryableDownloadError(err: unknown): boolean {
@@ -83,27 +92,26 @@ export function useDownloadManager(options: DownloadManagerOptions = {}) {
       .then((raw) => {
         if (!raw) return;
         const saved: DownloadTask[] = JSON.parse(raw);
-        dispatch({
-          type: 'HYDRATE',
-          tasks: saved
-            .filter((t) => t.status !== 'cancelled')
-            .map((task) => {
-              const localPlaylistPath = rebasePersistedDownloadPath(task.localPlaylistPath);
-              const legacyBrowserCompletion =
-                Platform.OS === 'web' &&
-                task.status === 'completed' &&
-                /^https?:\/\//i.test(localPlaylistPath ?? '');
-              return {
-                ...task,
-                status: legacyBrowserCompletion ? 'handed_off' as const : task.status,
-                localPlaylistPath,
-                completedAt: legacyBrowserCompletion ? undefined : task.completedAt,
-                browserHandoffAt: legacyBrowserCompletion
-                  ? task.completedAt ?? task.createdAt
-                  : task.browserHandoffAt,
-              };
-            }),
-        });
+        const restored = saved
+          .filter((t) => t.status !== 'cancelled')
+          .map((task) => {
+            const localPlaylistPath = rebasePersistedDownloadPath(task.localPlaylistPath);
+            const legacyBrowserCompletion =
+              Platform.OS === 'web' &&
+              task.status === 'completed' &&
+              /^https?:\/\//i.test(localPlaylistPath ?? '');
+            return {
+              ...task,
+              status: legacyBrowserCompletion ? 'handed_off' as const : task.status,
+              localPlaylistPath,
+              completedAt: legacyBrowserCompletion ? undefined : task.completedAt,
+              browserHandoffAt: legacyBrowserCompletion
+                ? task.completedAt ?? task.createdAt
+                : task.browserHandoffAt,
+            };
+          });
+        dispatch({ type: 'HYDRATE', tasks: restored });
+        if (Platform.OS !== 'web') void removeLeftoverPieces(restored);
       })
       .catch(() => {})
       .finally(() => {
@@ -197,6 +205,8 @@ export function useDownloadManager(options: DownloadManagerOptions = {}) {
             await delay(1_000 * (attempt + 1));
           }
         }
+
+        if (Platform.OS !== 'web') await removeDownloadPieces(localPlaylistPath);
 
         const isBrowserHandoff = Platform.OS === 'web';
         const finalStatus: DownloadStatus = isBrowserHandoff ? 'handed_off' : 'completed';

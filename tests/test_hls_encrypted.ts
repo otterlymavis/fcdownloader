@@ -31,6 +31,7 @@ Object.assign(fsMock, {
   deleteAsync: async (p: string) => { fs.rmSync(p, { recursive: true, force: true }); },
   writeAsStringAsync: async (p: string, s: string) => { fs.writeFileSync(p, s); },
   readAsStringAsync: async (p: string) => fs.readFileSync(p, 'utf8'),
+  readDirectoryAsync: async (p: string) => fs.readdirSync(p),
   createDownloadResumable: (url: string, dest: string, { headers }: any) => ({
     downloadAsync: async () => {
       const res = await fetch(url, { headers });
@@ -54,7 +55,7 @@ NativeModules.MediaMuxerModule = {
   },
 };
 
-const { downloadHLS, parseMedia, segmentIvHex } = require('../src/lib/hlsDownloader');
+const { downloadHLS, parseMedia, removeDownloadPieces, segmentIvHex } = require('../src/lib/hlsDownloader');
 
 const seqIv = (n: number) => { const b = Buffer.alloc(16); b.writeUInt32BE(n, 12); return b; };
 const encrypt = (data: Buffer, key: Buffer, iv: Buffer) => {
@@ -94,11 +95,33 @@ async function main() {
     assert.ok(!fs.existsSync(path.join(path.dirname(out), 'video.ts')), 'intermediate .ts must be removed');
     assert.ok(fs.readFileSync(out).equals(Buffer.concat(plain)), 'output must be the decrypted segments in order');
 
+    const dir = path.dirname(out);
+    assert.ok(fs.readdirSync(dir).length > 1, 'pieces stay until the download is marked complete');
+    await removeDownloadPieces(out);
+    assert.deepEqual(fs.readdirSync(dir), ['video.mp4'], 'only the finished video may remain');
+    assert.ok(fs.readFileSync(out).equals(Buffer.concat(plain)), 'cleanup must not touch the video');
+
     remuxFails = true;
     const kept: string = await downloadHLS(item('master.m3u8'), 'fallback');
     assert.equal(path.basename(kept), 'video.ts', 'a failed remux must keep the playable .ts');
     assert.ok(fs.readFileSync(kept).equals(Buffer.concat(plain)));
     remuxFails = false;
+
+    const folder = (name: string, files: string[]) => {
+      const d = path.join(root, 'downloads', name);
+      fs.mkdirSync(d, { recursive: true });
+      for (const f of files) fs.writeFileSync(path.join(d, f), 'x');
+      return d;
+    };
+    const dash = folder('dash', ['video_track.mp4', 'video_track_init.mp4', 'video_track_seg000000.m4s', 'cover.jpg']);
+    await removeDownloadPieces(`${dash}/video_track.mp4`);
+    assert.deepEqual(fs.readdirSync(dash).sort(), ['cover.jpg', 'video_track.mp4']);
+    // The segments are the only copy of the video in both of these.
+    const legacy = folder('legacy', ['playlist.m3u8', 'enc.key', 'seg000000.ts', 'seg000000.ts.done']);
+    await removeDownloadPieces(`${legacy}/playlist.m3u8`);
+    assert.equal(fs.readdirSync(legacy).length, 4, 'an old playlist download must keep its segments');
+    await removeDownloadPieces(`${legacy}/video.mp4`);
+    assert.equal(fs.readdirSync(legacy).length, 4, 'nothing may be removed without a finished video');
 
     const parse = (segment: string) => parseMedia(`#EXTM3U\n#EXTINF:6,\n${segment}`, base).isFmp4;
     assert.equal(parse('video.mp4/seg-1.ts'), false);
