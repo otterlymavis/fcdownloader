@@ -8,7 +8,7 @@ export default ({ config }: ConfigContext): ExpoConfig => {
     name: 'FCDownloader',
     slug: 'fcdownloader',
     owner: 'mabisuuu',
-    version: '1.5.22',
+    version: '1.5.23',
     orientation: 'default',
     userInterfaceStyle: 'automatic', // dark mode support
     platforms: ['ios', 'android', 'web'],
@@ -51,7 +51,7 @@ export default ({ config }: ConfigContext): ExpoConfig => {
     },
     ios: {
       bundleIdentifier: 'com.otterpia.fcdownloader',
-      buildNumber: '30',
+      buildNumber: '31',
       supportsTablet: true,
       infoPlist: {
         ...(allowInsecureHttp ? { NSAppTransportSecurity: { NSAllowsArbitraryLoads: true } } : {}),
