@@ -8,6 +8,7 @@
     "simulator": {
       "ios": {
         "simulator": true,
+        "image": "macos-tahoe-26.6-xcode-27.1",
         "resourceClass": "m-medium"
       }
     },
@@ -18,6 +19,7 @@
         "resourceClass": "medium"
       },
       "ios": {
+        "image": "macos-tahoe-26.6-xcode-27.1",
         "resourceClass": "m-medium"
       }
     },
@@ -27,6 +29,7 @@
         "resourceClass": "medium"
       },
       "ios": {
+        "image": "macos-tahoe-26.6-xcode-27.1",
         "resourceClass": "m-medium",
         "buildConfiguration": "Release"
       }
