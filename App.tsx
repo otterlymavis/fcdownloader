@@ -667,7 +667,13 @@ export default function App() {
     Linking.getInitialURL()
       .then((url) => { if (url) handleIncomingUrlRef.current(url); })
       .finally(() => { consumePendingShareUrl(); });
-    const sub = Linking.addEventListener('url', ({ url }) => handleIncomingUrlRef.current(url));
+    const sub = Linking.addEventListener('url', ({ url }) => {
+      handleIncomingUrlRef.current(url);
+      // The app delegate also stores the link natively. With the app already on
+      // screen no 'active' change follows to clear it, so it would download
+      // again on the next launch; the dedupe above drops this second copy.
+      consumePendingShareUrl();
+    });
     const appStateSub = AppState.addEventListener('change', (state) => {
       if (state === 'active') consumePendingShareUrl();
     });
